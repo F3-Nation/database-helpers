@@ -29,9 +29,12 @@ def parse_arguments():
     )
     parser.add_argument(
         "--target",
-        choices=["event_instances", "orgs"],
+        choices=["event_instances", "orgs", "backblasts"],
         default="event_instances",
-        help="Which DB records to process (default: event_instances).",
+        help=(
+            "Which DB records to process (default: event_instances). "
+            "backblasts moves backblast photo links off the old backblast-images bucket."
+        ),
     )
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument(
@@ -74,9 +77,12 @@ def parse_arguments():
     )
     parser.add_argument(
         "--if-exists",
-        choices=["overwrite", "skip", "error"],
-        default="overwrite",
-        help="Behavior when destination object already exists (default: overwrite).",
+        choices=["overwrite", "skip", "error", "keep"],
+        default=None,
+        help=(
+            "Behavior when destination object already exists. keep: do not copy, and point the "
+            "record at the existing object. Default: keep for backblasts, overwrite otherwise."
+        ),
     )
     parser.add_argument(
         "--tracker-file",
@@ -90,7 +96,7 @@ def parse_arguments():
     )
     parser.add_argument(
         "--resume-statuses",
-        default="copied,exists,missing,skipped_existing,forbidden,error",
+        default="copied,kept_existing,exists,missing,skipped_existing,forbidden,error",
         help="Comma-separated statuses that count as already processed when resuming.",
     )
     parser.add_argument(
@@ -109,6 +115,8 @@ def parse_arguments():
 
 
 ARGS = parse_arguments()
+if ARGS.if_exists is None:
+    ARGS.if_exists = "keep" if ARGS.target == "backblasts" else "overwrite"
 ENV = ARGS.env
 RUN_TIMESTAMP = datetime.now().strftime("%Y%m%d_%H%M%S")
 
@@ -136,6 +144,17 @@ DB_CONFIG = {
     "port": os.environ.get("PG_PORT", "5432")
 }
 
+# A link to an object in the old Slackbot bucket. Its object names are Slack file ids
+# with an extension (F0A9R0F6ETB.jpg, F0A9R0F6ETB_low_res.png), so the character class
+# ends the match at the quote, backslash or pipe that follows a link inside JSON or
+# Slack markup.
+OLD_BACKBLAST_BUCKET = "backblast-images"
+OLD_BACKBLAST_BUCKET_URL_RE = r"https://storage\.googleapis\.com/backblast-images/[A-Za-z0-9_.-]+"
+
+# Formats a browser and a Slack image block can show. A full-size photo in any other
+# format (such as HEIC) is passed over for the PNG small copy.
+WEB_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
+
 TARGET_CONFIG = {
     "event_instances": {
         "id_field": "event_instance_id",
@@ -160,7 +179,40 @@ TARGET_CONFIG = {
         "prefix": ORG_LOGO_PREFIX,
         "force_ext": ORG_FORCE_EXT,
     },
+    # One photo per backblast, chosen by resolve_backblast_sources. The query returns
+    # the link Slack shows (the image block's, usually the small copy) and every
+    # old-bucket link in the row, space-separated. The update points every old-bucket
+    # link in the row (the image block, the edit button's saved form, the plain-text
+    # backblast) at the one chosen photo.
+    "backblasts": {
+        "id_field": "event_instance_id",
+        "query": f"""
+            SELECT
+              id,
+              COALESCE(
+                substring(backblast_rich::text from '"image_url": "({OLD_BACKBLAST_BUCKET_URL_RE})"'),
+                substring(backblast_rich::text from '({OLD_BACKBLAST_BUCKET_URL_RE})'),
+                substring(backblast from '({OLD_BACKBLAST_BUCKET_URL_RE})')
+              ) AS source_url,
+              array_to_string(ARRAY(
+                SELECT DISTINCT (regexp_matches(
+                  coalesce(backblast_rich::text, '') || ' ' || coalesce(backblast, ''),
+                  '{OLD_BACKBLAST_BUCKET_URL_RE}', 'g'))[1]
+              ), ' ') AS all_old_urls
+            FROM event_instances
+            WHERE backblast_rich::text ~ '{OLD_BACKBLAST_BUCKET_URL_RE}'
+               OR backblast ~ '{OLD_BACKBLAST_BUCKET_URL_RE}'
+            ORDER BY 1
+        """,
+        "prefix": EVENT_INSTANCE_PREFIX,
+        "force_ext": EVENT_FORCE_EXT,
+        "keep_low_res_suffix": True,
+    },
 }
+
+# Backblast rows whose photo is an object already in the destination bucket:
+# event instance id -> that object's name. Filled by resolve_backblast_sources.
+DESTINATION_OVERRIDES = {}
 
 
 def validate_config():
@@ -356,6 +408,72 @@ def _write_values_cte_orgs(sql_file, changed_rows):
     sql_file.write(")\n")
 
 
+def _write_values_cte_backblasts(sql_file, changed_rows):
+    sql_file.write("WITH m(id, new_url) AS (\n")
+    sql_file.write("  VALUES\n")
+    for idx, row in enumerate(changed_rows):
+        suffix = ",\n" if idx < len(changed_rows) - 1 else "\n"
+        sql_file.write(f"    ({int(row['record_id'])}, {sql_quote(row['new_url'])}){suffix}")
+    sql_file.write(")\n")
+
+
+def _write_values_cte_backblast_rollback(sql_file, original_rows):
+    sql_file.write("WITH m(id, backblast_rich, backblast) AS (\n")
+    sql_file.write("  VALUES\n")
+    for idx, (row_id, rich_text, backblast) in enumerate(original_rows):
+        suffix = ",\n" if idx < len(original_rows) - 1 else "\n"
+        rich_literal = "NULL::jsonb" if rich_text is None else f"{sql_quote(rich_text)}::jsonb"
+        sql_file.write(f"    ({int(row_id)}, {rich_literal}, {sql_quote(backblast)}::varchar){suffix}")
+    sql_file.write(")\n")
+
+
+def fetch_backblast_originals(cursor, changed_rows):
+    """Current backblast columns of the changed rows, for the rollback script."""
+    ids = [int(row["record_id"]) for row in changed_rows]
+    cursor.execute(
+        "SELECT id, backblast_rich::text, backblast FROM event_instances WHERE id = ANY(%s) ORDER BY id",
+        (ids,),
+    )
+    return cursor.fetchall()
+
+
+def _write_backblast_sql(changed_rows, update_sql_path, rollback_sql_path, cursor):
+    """Update and rollback scripts for the backblasts target."""
+    pattern = sql_quote(OLD_BACKBLAST_BUCKET_URL_RE)
+    update_stmt = (
+        "UPDATE event_instances ei\n"
+        f"SET backblast_rich = regexp_replace(ei.backblast_rich::text, {pattern}, m.new_url, 'g')::jsonb,\n"
+        f"    backblast = regexp_replace(ei.backblast, {pattern}, m.new_url, 'g')\n"
+        "FROM m\n"
+        "WHERE ei.id = m.id\n"
+        f"  AND (ei.backblast_rich::text ~ {pattern} OR ei.backblast ~ {pattern});\n"
+    )
+    rollback_stmt = (
+        "UPDATE event_instances ei\n"
+        "SET backblast_rich = m.backblast_rich,\n"
+        "    backblast = m.backblast\n"
+        "FROM m\n"
+        "WHERE ei.id = m.id;\n"
+    )
+    # Read before the update runs, so the rollback restores the links as they are now.
+    original_rows = fetch_backblast_originals(cursor, changed_rows)
+
+    with open(update_sql_path, "w", encoding="utf-8") as update_sql:
+        update_sql.write("BEGIN;\n\n")
+        update_sql.write(f"-- Generated for {len(changed_rows)} rows\n")
+        _write_values_cte_backblasts(update_sql, changed_rows)
+        update_sql.write(update_stmt)
+        update_sql.write("\nCOMMIT;\n")
+
+    with open(rollback_sql_path, "w", encoding="utf-8") as rollback_sql:
+        rollback_sql.write("BEGIN;\n\n")
+        rollback_sql.write(f"-- Restores the backblast columns of {len(original_rows)} rows as they were\n")
+        rollback_sql.write("-- when this run started.\n")
+        _write_values_cte_backblast_rollback(rollback_sql, original_rows)
+        rollback_sql.write(rollback_stmt)
+        rollback_sql.write("\nCOMMIT;\n")
+
+
 def _write_values_cte_event_instances(sql_file, changed_rows):
     sql_file.write("WITH m(id, old_url, new_url, old_file_id, new_file_id) AS (\n")
     sql_file.write("  VALUES\n")
@@ -368,7 +486,7 @@ def _write_values_cte_event_instances(sql_file, changed_rows):
     sql_file.write(")\n")
 
 
-def write_update_and_rollback_sql(changed_rows, target_name, update_sql_path, rollback_sql_path):
+def write_update_and_rollback_sql(changed_rows, target_name, update_sql_path, rollback_sql_path, cursor):
     """Write SQL update/rollback scripts using only rows changed in this run."""
     if target_name not in TARGET_CONFIG:
         raise ValueError(f"Unsupported target for SQL generation: {target_name}")
@@ -379,6 +497,10 @@ def write_update_and_rollback_sql(changed_rows, target_name, update_sql_path, ro
                 sql_file.write("BEGIN;\n")
                 sql_file.write("-- No rows were copied in this run; nothing to update.\n")
                 sql_file.write("COMMIT;\n")
+        return
+
+    if target_name == "backblasts":
+        _write_backblast_sql(changed_rows, update_sql_path, rollback_sql_path, cursor)
         return
 
     if target_name == "orgs":
@@ -452,9 +574,102 @@ def build_destination_details(row_id, old_url, target_name):
     else:
         ext = f".{forced.lstrip('.')}"
 
-    destination_blob_name = f"{target['prefix']}{row_id}{ext}"
+    # The Slackbot stores a backblast's photo as <id>.<ext> and its small copy as
+    # <id>_low_res.png, so a small copy keeps that name.
+    suffix = ""
+    if target.get("keep_low_res_suffix"):
+        stem, _ = os.path.splitext(os.path.basename(urlparse(old_url).path))
+        if stem.endswith("_low_res"):
+            suffix = "_low_res"
+
+    destination_blob_name = DESTINATION_OVERRIDES.get(row_id) or f"{target['prefix']}{row_id}{suffix}{ext}"
     new_url = f"https://storage.googleapis.com/{NEW_BUCKET_NAME}/{destination_blob_name}"
     return destination_blob_name, new_url
+
+
+def _is_web_image(name):
+    return os.path.splitext(name)[1].lower() in WEB_IMAGE_EXTENSIONS
+
+
+def _old_bucket_url(object_name):
+    return f"https://storage.googleapis.com/{OLD_BACKBLAST_BUCKET}/{object_name}"
+
+
+def list_existing_full_size(storage_client):
+    """Newest web-format <id>.<ext> object per event instance id in the destination folder."""
+    newest = {}
+    blobs = storage_client.list_blobs(
+        NEW_BUCKET_NAME,
+        prefix=EVENT_INSTANCE_PREFIX,
+        fields="items(name,updated),nextPageToken",
+    )
+    for blob in blobs:
+        remainder = blob.name[len(EVENT_INSTANCE_PREFIX):]
+        stem, _ = os.path.splitext(remainder)
+        if "/" in remainder or not stem.isdigit() or not _is_web_image(remainder):
+            continue
+        row_id = int(stem)
+        if row_id not in newest or blob.updated > newest[row_id][1]:
+            newest[row_id] = (blob.name, blob.updated)
+    return {row_id: name for row_id, (name, _) in newest.items()}
+
+
+def list_old_bucket_full_size(storage_client):
+    """Old-bucket full-size web-format object names, keyed by Slack file id."""
+    by_file_id = {}
+    for blob in storage_client.list_blobs(OLD_BACKBLAST_BUCKET, fields="items(name),nextPageToken"):
+        stem, _ = os.path.splitext(blob.name)
+        if "/" in blob.name or stem.endswith("_low_res") or not _is_web_image(blob.name):
+            continue
+        by_file_id.setdefault(stem, blob.name)
+    return by_file_id
+
+
+def resolve_backblast_sources(rows, existing_full_size, old_full_size):
+    """
+    Pick one photo per backblast row, highest resolution first:
+    1. a full-size <id>.<ext> already in the destination folder (the newest when there
+       are several), used as is, since it is at least as current as the old bucket;
+    2. a full-size old-bucket link in the row;
+    3. the full-size original of the row's small copy, found by Slack file id in the
+       old bucket;
+    4. the small copy Slack shows.
+    Returns (id, source_url, None) rows and records case 1 in DESTINATION_OVERRIDES.
+    Counts per case are returned for the run summary.
+    """
+    resolved = []
+    counts = {"existing_full_size": 0, "old_link_full_size": 0, "old_bucket_full_size": 0, "low_res": 0}
+    for row_id, shown_url, all_old_urls in rows:
+        old_urls = (all_old_urls or "").split()
+        if row_id in existing_full_size:
+            DESTINATION_OVERRIDES[row_id] = existing_full_size[row_id]
+            resolved.append((row_id, shown_url, None))
+            counts["existing_full_size"] += 1
+            continue
+
+        full_links = [
+            url for url in old_urls
+            if not os.path.splitext(os.path.basename(url))[0].endswith("_low_res") and _is_web_image(url)
+        ]
+        if full_links:
+            resolved.append((row_id, full_links[0], None))
+            counts["old_link_full_size"] += 1
+            continue
+
+        original = None
+        for url in [shown_url] + old_urls:
+            stem = os.path.splitext(os.path.basename(url))[0]
+            if stem.endswith("_low_res") and stem[: -len("_low_res")] in old_full_size:
+                original = old_full_size[stem[: -len("_low_res")]]
+                break
+        if original:
+            resolved.append((row_id, _old_bucket_url(original), None))
+            counts["old_bucket_full_size"] += 1
+            continue
+
+        resolved.append((row_id, shown_url, None))
+        counts["low_res"] += 1
+    return resolved, counts
 
 
 def read_http_source(url, timeout_seconds):
@@ -620,10 +835,16 @@ def process_row(row, storage_client, destination_bucket, target_name, missing_on
 
     dest_bucket = destination_bucket
 
+    # The row already has its photo in the destination; never copy over it.
+    if row_id in DESTINATION_OVERRIDES:
+        return with_status("kept_existing")
+
     try:
         if ARGS.if_exists != "overwrite":
             destination_blob = dest_bucket.blob(destination_blob_name)
             if destination_blob.exists():
+                if ARGS.if_exists == "keep":
+                    return with_status("kept_existing")
                 if ARGS.if_exists == "skip":
                     return with_status("skipped_existing")
                 return with_status("error", f"Destination exists: {destination_blob_name}")
@@ -732,6 +953,25 @@ def migrate_images():
 
     rows = [row for row in rows if not is_already_in_desired_format(row[0], row[1], target_name)]
 
+    resolution_counts = None
+    if target_name == "backblasts":
+        # Choosing the full-size photo needs both buckets' object lists, so this target
+        # reads from GCS even in map-only mode. It never writes there in that mode.
+        print("Listing destination and old-bucket objects to pick each backblast's photo...")
+        listing_client = storage.Client()
+        rows, resolution_counts = resolve_backblast_sources(
+            rows,
+            list_existing_full_size(listing_client),
+            list_old_bucket_full_size(listing_client),
+        )
+        print(
+            "Photo chosen per backblast: "
+            f"existing full-size in destination={resolution_counts['existing_full_size']} "
+            f"full-size old link={resolution_counts['old_link_full_size']} "
+            f"full-size original in old bucket={resolution_counts['old_bucket_full_size']} "
+            f"small copy only={resolution_counts['low_res']}"
+        )
+
     original_candidate_count = len(rows)
     print(f"Found {original_candidate_count} candidate records.")
 
@@ -799,6 +1039,7 @@ def migrate_images():
             "mode": mode,
             "target": target_name,
             "arguments": vars(ARGS),
+            "photo_choice": resolution_counts,
             "counts": {
                 "candidate_rows_total": original_candidate_count,
                 "skipped_from_resume": skipped_from_resume,
@@ -818,7 +1059,7 @@ def migrate_images():
 
         cursor.close()
         conn.close()
-        print("Map-only run complete. No GCS operations were performed.")
+        print("Map-only run complete. No objects were copied.")
         print(f"Audit JSON written to: {audit_json_path}")
         return
 
@@ -829,6 +1070,7 @@ def migrate_images():
         verify_bucket_access(destination_bucket, "destination")
 
     copied_count = 0
+    kept_existing_count = 0
     exists_count = 0
     missing_count = 0
     skipped_existing_count = 0
@@ -871,8 +1113,11 @@ def migrate_images():
             }
             append_tracker_record(tracker_path, tracker_record)
 
-            if status == "copied":
-                copied_count += 1
+            if status in ("copied", "kept_existing"):
+                if status == "copied":
+                    copied_count += 1
+                else:
+                    kept_existing_count += 1
                 changed_rows.append(
                     {
                         "record_id": result["record_id"],
@@ -896,19 +1141,21 @@ def migrate_images():
 
             if ARGS.progress_every > 0 and idx % ARGS.progress_every == 0:
                 print(
-                    f"Processed {idx}/{len(rows)} | copied={copied_count} exists={exists_count} "
+                    f"Processed {idx}/{len(rows)} | copied={copied_count} kept={kept_existing_count} "
+                    f"exists={exists_count} "
                     f"missing={missing_count} skipped={skipped_existing_count} "
                     f"forbidden={forbidden_count} errors={error_count}"
                 )
 
     missing_csv_path = resolve_output_path(ARGS.missing_csv, "missing_source_objects", target_name)
     write_missing_csv(missing_rows, missing_csv_path, id_field)
-    write_update_and_rollback_sql(changed_rows, target_name, update_sql_path, rollback_sql_path)
+    write_update_and_rollback_sql(changed_rows, target_name, update_sql_path, rollback_sql_path, cursor)
 
     print("\nMigration summary:")
     if ARGS.missing_only:
         print(f"  Exists in source: {exists_count}")
     print(f"  Copied: {copied_count}")
+    print(f"  Kept existing destination objects (record still updated): {kept_existing_count}")
     print(f"  Missing source objects: {missing_count}")
     print(f"  Skipped existing destination objects: {skipped_existing_count}")
     print(f"  Forbidden: {forbidden_count}")
@@ -928,12 +1175,14 @@ def migrate_images():
         "mode": mode,
         "target": target_name,
         "arguments": vars(ARGS),
+        "photo_choice": resolution_counts,
         "counts": {
             "candidate_rows_total": original_candidate_count,
             "skipped_from_resume": skipped_from_resume,
             "rows_selected_for_run": len(rows),
             "processed_rows": processed_count,
             "copied": copied_count,
+            "kept_existing": kept_existing_count,
             "exists": exists_count,
             "missing": missing_count,
             "skipped_existing": skipped_existing_count,

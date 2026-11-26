@@ -5,6 +5,7 @@ This script migrates image URLs from database records into a destination GCS buc
 Supported record targets:
 - event_instances: reads meta.files[0]
 - orgs: reads logo_url
+- backblasts: reads links to the old `backblast-images` bucket in event_instances.backblast_rich and event_instances.backblast
 
 Supported source URL types:
 - GCS URLs (any bucket): copied server-side when accessible
@@ -13,6 +14,51 @@ Supported source URL types:
 Destination naming:
 - event_instances -> event_instance_images/<id>.<ext>
 - orgs -> org-logos/<id>.<ext>
+- backblasts -> event_instance_images/<id>.<ext>, or event_instance_images/<id>_low_res.png when only the small copy is available (the names the Slackbot uses)
+
+## Moving backblast photos off the old backblast-images bucket
+
+The `backblasts` target moves every backblast photo link to `gs://backblast-images`
+(the old Slackbot project's bucket) into `f3-public-images/event_instance_images/`.
+
+- **One photo per backblast, highest resolution first.** For each row the script uses,
+  in order:
+  1. a full-size `<id>.<ext>` already in `event_instance_images/` (the newest, when
+     there are several). Nothing is copied: what is already there is treated as current.
+  2. a full-size old-bucket link in the row (the "Edit this backblast" button keeps one);
+  3. the full-size original of the row's small copy, found in the old bucket by its Slack
+     file id;
+  4. the small copy (`_low_res.png`) Slack shows.
+
+  Only formats a browser and Slack can show count as full-size (JPEG, PNG, GIF, WebP);
+  a HEIC original is passed over for the small copy.
+- **Every old link in the row** (the image block, the edit button's saved form and the
+  plain-text `backblast` column) is pointed at that one photo, so a second photo in the
+  same row is dropped.
+- **Existing objects win.** The target defaults to `--if-exists keep`: when the
+  destination object already exists, nothing is copied and the row is pointed at it.
+  A row matched in step 1 is never copied over, whatever `--if-exists` says.
+- **Map-only** still lists both buckets to choose each photo; it copies nothing.
+- **Update SQL** rewrites only links that match the old bucket's URL exactly, and only on
+  rows that still contain one. The rollback SQL restores both columns as they were when
+  the run started.
+
+Run order (production):
+
+python main.py prod --target backblasts --missing-only
+python main.py prod --target backblasts
+
+Then review and apply `temp/<timestamp>_update_type_backblasts.sql`, keeping its
+`rollback` file. The `event_instances` audit trigger writes one history row per updated
+backblast.
+
+Check that no links remain (should be 0):
+
+```sql
+SELECT count(*) FROM event_instances
+WHERE backblast_rich::text ~ 'storage\.googleapis\.com/backblast-images/'
+   OR backblast ~ 'storage\.googleapis\.com/backblast-images/';
+```
 
 ## Prerequisites
 
@@ -55,8 +101,9 @@ Optional extension behavior:
 - DEFAULT_IMAGE_EXT=jpg (fallback when source URL has no extension)
 
 Destination collision behavior:
-- --if-exists overwrite (default): overwrite destination object if it already exists
-- --if-exists skip: do not overwrite existing destination objects
+- --if-exists overwrite (default for event_instances and orgs): overwrite destination object if it already exists
+- --if-exists skip: do not overwrite existing destination objects, and leave the record unchanged
+- --if-exists keep (default for backblasts): do not copy, and point the record at the existing object
 - --if-exists error: treat an existing destination object as an error
 
 Example files included:
