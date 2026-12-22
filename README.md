@@ -226,3 +226,25 @@ WHERE id = :'old_org'::int;
   \quit
 \endif
 ```
+
+## Annual data review reports
+
+Run either query as a single read-only statement in DBeaver or psql with an
+authorized account. In `settings`, leave `root_id` null for nationwide totals,
+or replace `null::integer` with an org ID. Set `include_descendants` to false
+for that org alone. Both reports exclude inactive records and branches.
+Match the threshold and campaign launch to the current annual review settings
+in the F3 Nation app. The dashboard may cache results for five minutes.
+
+- [Progress](Queries/Get-AnnualReviewProgress.sql) shows overall and nonempty
+  type totals across all pages. A missing or earlier review date is due.
+  Completion is null for an empty scope. Requires read access to orgs,
+  locations and events.
+- [Activity](Queries/Get-AnnualReviewActivity.sql) also requires the installed
+  `public.review_activity` function and existing execution rights, not access
+  to raw history. Campaign counts cover distinct records crossing the threshold
+  since launch. The edit percentage uses those records as its denominator.
+  Email additions and location or schedule changes in that same save can overlap.
+  Weekly counts include business edits regardless of review, once per record
+  per 168-hour period ending at the report timestamp. Null counts mean history
+  is unavailable, not zero. A null percentage means no usable denominator.
