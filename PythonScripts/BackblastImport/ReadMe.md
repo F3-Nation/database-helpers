@@ -17,7 +17,7 @@ The following table explains the columns required in the `posts_to_import.sample
 | series_id     | No        | Database ID (integer) of the Event (if there is one)             | https://map.f3nation.com/admin/workouts  |
 | start_date    | **Yes**   | Date of the event (YYYY-MM-DD)                                   |                                          |
 | start_time    | No        | Start time of the event (HHMM, 24hr, e.g., 0530 for 5:30am)      |                                          |
-| name          | No        | Name/title of the event (Defaults to AO name)                    |                                          |
+| name          | No        | Name/title of the event (Defaults to Imported Event)                    |                                          |
 | description   | No        | Description of the event (You most likely don't have one)        |                                          |
 | backblast     | No        | Backblast text (detailed workout notes)                          |                                          |
 | user_id       | **Yes**   | Database ID (integer) of the PAX that attended or Q'd            | https://map.f3nation.com/admin/users/all |
@@ -29,7 +29,7 @@ The following table explains the columns required in the `posts_to_import.sample
 - If `post_type` is Co-Q (case sensative), it will log that PAX as having Co-Q'd
 - If `post_type` has anything other than Q or Co-Q (case sensative), it will log that PAX as a normal post.
 - `org_id`, `location_id`, `series_id`, and `user_id` need to be integers that exist in the F3 Nation database (as visualized in the Admin portal). Prior to import, the script will ensure they all exist. If they don't, the import will not run. If you need help finding IDs - or if you need a database export to help you match IDs, talk to a Nation Admin.
-- An Event will be determined by a unique combination of `org_id`, `location_id`, `series_id`, `start_date`, `start_time`, `name`, `description`, `backblast`. If any of these fields differ, the import will treat is as 2 different events.
+- An Event will be determined by a unique combination of `org_id`, `location_id`, `series_id`, `start_date`, `start_time`, `name`, `description`, `backblast`. If any of these fields differ, the rows form separate groups. Conflicting groups for one AO or series on the same date abort the entire file.
 - Each PAX may only be on an event once. I.e., do not list them as Q and later with no post_type for the same event. The import will not run if there are any duplicates.
 - There must be 1 and only 1 Q per event
 
@@ -58,44 +58,50 @@ python import_backblasts.py --input_csv harrisburg_backblasts.csv --log_file bac
 - `--input_csv` (REQUIRED) - Path to CSV file
 - `--environment` - `staging` or `prod` (defaults to `staging`)
 - `--commit` - Commit changes to database (defaults to dry-run with rollback)
-- `--log_file` - Path to log file (defaults to `import_backblasts.log`)
+- `--log_file` - Path to log file (defaults to a timestamped log next to the CSV)
 
 By default, the script runs in **dry-run mode** with automatic rollback. Use the `--commit` flag to actually persist changes to the database. This allows you to validate your data and see any errors before making permanent changes.
 
-## Import Summary & Backout Plan
+## Existing workouts and backout
 
-After each import run (successful or failed), the script generates two important artifacts:
+Q, Co-Q and all other posts write actual attendance directly as `q`, `co_q` and
+`pax`. The importer only creates new workouts. If the AO or supplied series
+already has an instance on the date (including inactive or moved series slots),
+it stops for operator review and rolls back the whole file. This includes repeat
+imports, planned Qs, existing actual posts and even distinct same-day workouts
+at different times or locations. Review the reported IDs; do not change IDs or
+dates to bypass a conflict. No scheduled event or planned attendance is edited.
 
-### 1. Detailed Import Summary
-The log file shows a comprehensive summary at the end:
-```
-================================================================================
-IMPORT SUMMARY
-================================================================================
-Total rows processed: 1995
-Unique events created: 686
-Attendance records created: 1995
-Q assignments: 686
-Co-Q assignments: 5
-Unique organizations: 5
-Unique locations: 5
-Oldest event date: 2021-04-01
-Most recent event date: 2023-12-30
-```
+Run during a quiet window: both modes require a table lock that blocks event
+instance writes during import and fails immediately if a conflicting lock exists.
+The log includes counts and dates. Keep CSVs, logs and backout files private.
 
-This helps you quickly verify the scope of your import including date ranges and geographic distribution.
+Only a committed import produces `<input>_backout_<timestamp>.sql` beside the CSV.
+The script stages it as `.sql.pending` before commit. If interrupted, verify the
+transaction outcome before considering any pending file. Dry runs roll back;
+sequence numbers can still advance.
 
-### 2. Automatic SQL Backout File
-A timestamped SQL rollback script is automatically generated in the same directory (e.g., `backout_prod_20260228_031233.sql`). This file contains all the SQL DELETE commands needed to completely remove the imported data if something goes wrong:
+Review the SQL and use only the original database and the matching file:
 
 ```bash
-# To rollback an import, simply execute:
-psql -f backout_prod_20260228_031233.sql
+psql -X -v ON_ERROR_STOP=1 -d DATABASE -f PATH_TO_BACKOUT.sql
 ```
 
-**Important:** The backout file is generated:
-- ✓ On successful imports (after committed)
-- ✓ On failed imports (with whatever data was inserted before the failure)
-- ✓ On dry-run tests (with the would-be deleted data)
+Backout is one atomic statement. It checks inserted IDs, transaction versions
+and creation timestamps, and refuses changed or missing rows or new attendance,
+tag or event-type links. If it refuses, investigate rather than removing guards.
+These checks are not portable across database restores.
 
-This allows you to safely test and commit imports knowing you can always roll back if needed.
+## Integration tests
+
+Use Python with the packages in `requirements.txt`, a local Docker engine and a
+checkout of the Nation SQL migrations. From this directory:
+
+```bash
+python -m pip install -r requirements.txt
+DRIZZLE_DIR=/path/to/f3-nation/packages/db/drizzle python -m unittest -v
+```
+
+The suite starts and removes its own loopback-only PostgreSQL 17 container,
+applies the migrations and runs the CLI with synthetic data and no dotenv file.
+It does not need staging or production credentials.

@@ -2,7 +2,6 @@ import argparse
 import csv
 import os
 import psycopg2
-from psycopg2.extras import execute_batch
 import sys
 import time
 from datetime import datetime, timezone
@@ -43,7 +42,7 @@ COMMIT = args.commit
 CSV_FILE = args.input_csv
 
 # Shared timestamp code so the log and backout SQL files are correlated
-RUN_TIMESTAMP = datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')
+RUN_TIMESTAMP = datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S_%f')
 _csv_dir = os.path.dirname(os.path.abspath(CSV_FILE))
 _csv_base = os.path.splitext(os.path.basename(CSV_FILE))[0]
 LOG_FILE = args.log_file or os.path.join(_csv_dir, f'{_csv_base}_{RUN_TIMESTAMP}.log')
@@ -251,16 +250,24 @@ def insert_event_instances(cur, rows, id_tracker):
 
     print(f"\n[EVENT INSTANCES] Found {len(event_keys)} unique event(s) to create:")
     
+    # No unique slot constraint: serialize the check and insert against other writers.
+    cur.execute("LOCK TABLE event_instances IN SHARE ROW EXCLUSIVE MODE NOWAIT")
     event_map = {}
     for i, key in enumerate(event_keys, 1):
         org_id, location_id, series_id, start_date, start_time, name, description, backblast = key
         pax_count = pax_counts[key]
         print(f"  [{i}] org_id={org_id}, location_id={location_id}, series_id={series_id or 'None'}, date={start_date}, time={start_time or 'N/A'}, name={name or 'N/A'}, pax_count={pax_count}")
-        if description:
-            print(f"      description: {description[:100]}{'...' if len(description) > 100 else ''}")
-        if backblast:
-            print(f"      backblast: {backblast[:100]}{'...' if len(backblast) > 100 else ''}")
-        
+        # A title, time or location discrepancy is not proof of a different workout.
+        # Include moved slots and inactive instances rather than recreating them.
+        cur.execute("""
+            SELECT id FROM event_instances
+            WHERE (org_id = %s OR series_id = %s)
+              AND (start_date = %s OR series_slot_date = %s)
+        """, (org_id, series_id or None, start_date, start_date))
+        matches = [record[0] for record in cur.fetchall()]
+        if matches:
+            raise ValueError(f"Existing workout(s) {matches} on {start_date}: operator review required")
+
         cur.execute(
             """
             INSERT INTO event_instances (
@@ -307,11 +314,11 @@ def insert_attendance(cur, rows, event_map, id_tracker):
         
         cur.execute(
             """
-            INSERT INTO attendance (event_instance_id, user_id, is_planned)
-            VALUES (%s, %s, %s)
+            INSERT INTO attendance (event_instance_id, user_id, is_planned, attendance_type)
+            VALUES (%s, %s, false, %s)
             RETURNING id
             """,
-            (event_instance_id, user_id, False)
+            (event_instance_id, user_id, {'Q': 'q', 'Co-Q': 'co_q'}.get(post_type, 'pax'))
         )
         attendance_id = cur.fetchone()[0]
         attendance_map[(event_instance_id, user_id)] = attendance_id
@@ -320,83 +327,48 @@ def insert_attendance(cur, rows, event_map, id_tracker):
     return attendance_map
 
 
+def generate_backout_sql(cur, id_tracker):
+    """Stage an atomic backout before commit. Only interpolate DB-generated numbers."""
+    events = ','.join(map(str, id_tracker['event_instance_ids']))
+    posts = ','.join(map(str, id_tracker['attendance_ids']))
+    cur.execute("SELECT xmin, extract(epoch FROM created) FROM event_instances WHERE id = %s",
+                (id_tracker['event_instance_ids'][0],))
+    xid, created = cur.fetchone()
+    # All inserts share a transaction and the schema's UTC now() default.
+    filename = os.path.join(_csv_dir, f'{_csv_base}_backout_{RUN_TIMESTAMP}.sql')
+    with open(filename + '.pending', 'x', encoding='utf-8') as f:
+        f.write(f"""-- {ENV} import {RUN_TIMESTAMP}. Run only on the original database.
+DO $backout$
+DECLARE
+    events int[] := ARRAY[{events}];
+    posts int[] := ARRAY[{posts}];
+    affected int;
+BEGIN
+    -- Block new FK references before checking for cascading deletes.
+    PERFORM id FROM public.event_instances WHERE id = ANY(events) FOR UPDATE;
+    DELETE FROM public.attendance
+    WHERE id = ANY(posts) AND event_instance_id = ANY(events) AND NOT is_planned
+      AND xmin = '{xid}' AND extract(epoch FROM created) = {created};
+    GET DIAGNOSTICS affected = ROW_COUNT;
+    IF affected <> cardinality(posts)
+       OR EXISTS (SELECT FROM public.attendance WHERE event_instance_id = ANY(events))
+       OR EXISTS (SELECT FROM public.event_instances_x_event_types WHERE event_instance_id = ANY(events))
+       OR EXISTS (SELECT FROM public.event_tags_x_event_instances WHERE event_instance_id = ANY(events))
+    THEN
+        RAISE EXCEPTION 'Attendance changed or dependent records exist; operator review required';
+    END IF;
 
+    DELETE FROM public.event_instances
+    WHERE id = ANY(events) AND xmin = '{xid}' AND extract(epoch FROM created) = {created};
+    GET DIAGNOSTICS affected = ROW_COUNT;
+    IF affected <> cardinality(events) THEN
+        RAISE EXCEPTION 'Workout changed or missing; operator review required';
+    END IF;
+END
+$backout$;
+""")
+    return filename
 
-
-def generate_backout_sql(id_tracker, csv_file, env, timestamp):
-    """Generate a SQL file with DELETE commands to rollback the import."""
-    # Write the backout file next to the input CSV, correlated by timestamp
-    csv_dir = os.path.dirname(os.path.abspath(csv_file))
-    csv_base = os.path.splitext(os.path.basename(csv_file))[0]
-    sql_file = os.path.join(csv_dir, f'{csv_base}_backout_{timestamp}.sql')
-    
-    with open(sql_file, 'w', encoding='utf-8') as f:
-        f.write(f"-- Backout SQL for import from {csv_file}\n")
-        f.write(f"-- Generated: {datetime.now(timezone.utc).isoformat()}Z\n")
-        f.write(f"-- Environment: {env}\n")
-        f.write(f"-- This file will rollback all inserted data\n\n")
-        
-        # Delete in reverse order of insertion to respect foreign keys
-        if id_tracker['attendance_with_types']:
-            f.write("-- Delete attendance_x_attendance_types records\n")
-            attendance_with_types_str = ','.join(str(id) for id in id_tracker['attendance_with_types'])
-            f.write(f"DELETE FROM attendance_x_attendance_types WHERE attendance_id IN ({attendance_with_types_str});\n\n")
-        
-        if id_tracker['attendance_ids']:
-            f.write("-- Delete attendance records\n")
-            attendance_ids_str = ','.join(str(id) for id in id_tracker['attendance_ids'])
-            f.write(f"DELETE FROM attendance WHERE id IN ({attendance_ids_str});\n\n")
-        
-        if id_tracker['event_instance_ids']:
-            f.write("-- Delete event_instances records\n")
-            event_instance_ids_str = ','.join(str(id) for id in id_tracker['event_instance_ids'])
-            f.write(f"DELETE FROM event_instances WHERE id IN ({event_instance_ids_str});\n\n")
-        
-        f.write("-- Summary of deleted records\n")
-        f.write(f"-- Event instances deleted: {len(id_tracker['event_instance_ids'])}\n")
-        f.write(f"-- Attendance records deleted: {len(id_tracker['attendance_ids'])}\n")
-        f.write(f"-- Attendance type assignments deleted: {len(id_tracker['attendance_with_types'])}\n")
-    
-    return sql_file
-
-
-
-def insert_attendance_x_types(cur, rows, event_map, attendance_map, id_tracker):
-    """Insert attendance_x_attendance_types rows for Q/Co-Q types."""
-    q_count = 0
-    coq_count = 0
-    attendance_with_types = set()
-    
-    for row in rows:
-        post_type = row.get('post_type', '')
-        if post_type in ('Q', 'Co-Q'):
-            # Get the event key to look up event_instance_id
-            event_key = row['_event_key']
-            event_instance_id = event_map[event_key]
-            
-            # Look up the attendance_id
-            attendance_key = (event_instance_id, row['user_id'])
-            if attendance_key in attendance_map:
-                attendance_id = attendance_map[attendance_key]
-                attendance_with_types.add(attendance_id)
-                
-                # Map post_type to attendance_type_id
-                attendance_type_id = 2 if post_type == 'Q' else 3  # Example: 2=Q, 3=Co-Q
-                print(f"  [ATTENDANCE TYPES] user_id={row['user_id']}, type={post_type}, attendance_type_id={attendance_type_id}")
-                
-                cur.execute(
-                    "INSERT INTO attendance_x_attendance_types (attendance_id, attendance_type_id) VALUES (%s, %s)",
-                    (attendance_id, attendance_type_id)
-                )
-                
-                if post_type == 'Q':
-                    q_count += 1
-                else:
-                    coq_count += 1
-    
-    # Store attendance_ids that had types assigned for backout
-    id_tracker['attendance_with_types'] = list(attendance_with_types)
-    return q_count, coq_count
 
 def main():
     # Ensure CSV_FILE is not None (should be caught earlier, but satisfies type checker)
@@ -405,8 +377,7 @@ def main():
     # ID tracking for backout
     id_tracker = {
         'event_instance_ids': [],
-        'attendance_ids': [],
-        'attendance_with_types': []
+        'attendance_ids': []
     }
     
     # Performance tracking
@@ -433,6 +404,10 @@ def main():
     
     print(f"\n[CSV] Loaded {len(rows)} row(s) from {CSV_FILE}")
     
+    if not rows:
+        print("[ERROR] Empty input")
+        return 1
+
     # Enrich rows with event keys for consistent use throughout
     enrich_rows_with_event_keys(rows)
 
@@ -447,8 +422,7 @@ def main():
     
     if validation_errors > 0:
         print(f"\n[ERROR] {validation_errors} validation error(s) found. Aborting.")
-        log_handle.close()
-        return
+        return 1
     
     print(f"  ✓ All {len(rows)} row(s) passed validation")
 
@@ -460,8 +434,7 @@ def main():
         for dup in duplicates:
             print(f"  Org {dup['org_id']}, Location {dup['location_id']}, Date {dup['start_date']}, User {dup['user_id']}: appears in rows {dup['row_indices']} ({dup['count']} times)")
         print("\nAbort: Cannot proceed with duplicate attendance records. Fix the CSV and retry.")
-        log_handle.close()
-        return
+        return 1
     
     print(f"  ✓ No duplicate attendance records found")
 
@@ -485,8 +458,7 @@ def main():
                 print(f"    Qs: {qs_info}")
         
         print("\nAbort: Cannot proceed with Q validation errors. Fix the CSV and retry.")
-        log_handle.close()
-        return
+        return 1
     
     print(f"  ✓ All events have exactly 1 Q")
     
@@ -495,6 +467,8 @@ def main():
     # Connect to DB
     print(f"\n[DATABASE] Connecting to {ENV} database...")
     conn = connect_db()
+    # See commits made between ID validation and acquiring the event table lock.
+    conn.set_session(isolation_level='READ COMMITTED')
     cur = conn.cursor()
     print("  ✓ Connected")
 
@@ -506,7 +480,7 @@ def main():
             for error in errors:
                 print(f"  ✗ {error}")
             conn.rollback()
-            return
+            return 1
         
         print(f"\n  ✓ All IDs validated successfully")
 
@@ -520,12 +494,8 @@ def main():
         attendance_map = insert_attendance(cur, rows, event_map, id_tracker)
         timers['attendance'] = time.time() - start_attendance
         
-        # Insert attendance_x_types
-        print(f"\n[ATTENDANCE TYPES] Processing Q/Co-Q assignments:")
-        start_types = time.time()
-        q_count, coq_count = insert_attendance_x_types(cur, rows, event_map, attendance_map, id_tracker)
-        timers['attendance_types'] = time.time() - start_types
-        print(f"  ✓ Created {q_count} Q assignment(s), {coq_count} Co-Q assignment(s)")
+        q_count = sum(row.get('post_type') == 'Q' for row in rows)
+        coq_count = sum(row.get('post_type') == 'Co-Q' for row in rows)
 
         # Calculate summary statistics
         org_ids = set()
@@ -571,14 +541,13 @@ def main():
         print(f"Ingest & Validate:    {timers['ingest_and_validate']:8.2f}s")
         print(f"Event Instances:      {timers['event_instances']:8.2f}s")
         print(f"Attendance:           {timers['attendance']:8.2f}s")
-        print(f"Attendance Types:     {timers['attendance_types']:8.2f}s")
         print(f"TOTAL:                {time.time() - start_total:8.2f}s")
         print("=" * 80)
 
         # Commit or rollback based on COMMIT flag
         if COMMIT:
+            backout_file = generate_backout_sql(cur, id_tracker)
             conn.commit()
-            print("\n✓ SUCCESS: Import completed and COMMITTED to database.")
         else:
             conn.rollback()
             print("\n✓ DRY RUN: Import completed successfully (transaction rolled back).")
@@ -588,20 +557,24 @@ def main():
         conn.rollback()
         print(f"\n[ERROR] Import failed with exception: {e}")
         raise
+    else:
+        if COMMIT:
+            print("\n✓ SUCCESS: Import completed and COMMITTED to database.")
+            try:
+                os.rename(backout_file + '.pending', backout_file)
+            except OSError as error:
+                print(f"[ERROR] Backout file remains at {backout_file}.pending: {error}")
+                return 1
+            print(f"[BACKOUT] SQL rollback file generated: {backout_file}")
     finally:
         cur.close()
         conn.close()
-        
-        # Generate backout SQL file
-        backout_file = generate_backout_sql(id_tracker, CSV_FILE, ENV, RUN_TIMESTAMP)
-        print(f"\n[BACKOUT] SQL rollback file generated: {backout_file}")
-        print(f"  To rollback this import, execute: psql -f {backout_file}")
-        
-        # Restore original stdout/stderr before closing log file
-        sys.stdout = sys.__stdout__
-        sys.stderr = sys.__stderr__
-        log_handle.close()
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        sys.exit(main())
+    finally:
+        sys.stdout = sys.__stdout__
+        sys.stderr = sys.__stderr__
+        log_handle.close()
